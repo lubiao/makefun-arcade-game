@@ -1,470 +1,553 @@
-// The game's rules and state, with no drawing and no browser in it: the ship, the
-// blooms, bullets, power-ups, particles, waves, score, combo and lives. step()
-// advances one fixed step and returns what happened as bit flags, so the caller can
-// react without the world knowing about screens or sound. Nothing here allocates
-// after createWorld returns.
-import { BLOOM, COMBO, FIELD, LIVES, PLAYER, POOL, POWER, WAVE } from './config.js';
+// VOIDBLOOM simulation: pure game logic with no canvas or DOM access.
+// The renderer reads this state, the input module feeds it, and main.js
+// advances it in fixed steps, so the same seed and inputs always produce
+// the same run.
 
-export const KIND_HEX = 'hex';
-export const KIND_DART = 'dart';
-export const KIND_SPLIT = 'split';
-export const KIND_SHARD = 'shard';
+import {
+  ARENA_HEIGHT,
+  ARENA_MARGIN,
+  ARENA_WIDTH,
+  BULLET_LIFE_SECONDS,
+  BULLET_RADIUS,
+  BULLET_SPEED,
+  COMBO_PER_MULTIPLIER,
+  COMBO_WINDOW_SECONDS,
+  ENEMY_STATS,
+  FIRE_INTERVAL_SECONDS,
+  LIFE_OVERFLOW_POINTS,
+  MAX_MULTIPLIER,
+  POWERUP_DROP_CHANCE,
+  POWERUP_LIFE_SECONDS,
+  POWERUP_RADIUS,
+  RAPID_FIRE_INTERVAL_SECONDS,
+  RAPID_SECONDS,
+  RESPAWN_INVULNERABLE_SECONDS,
+  SHIELD_SECONDS,
+  SHIP_DRAG,
+  SHIP_MAX_LIVES,
+  SHIP_MAX_SPEED,
+  SHIP_RADIUS,
+  SHIP_START_LIVES,
+  SHIP_THRUST,
+  SPREAD_ANGLE_RADIANS,
+  SPREAD_SECONDS,
+  WAVE_BASE_BUDGET,
+  WAVE_BUDGET_GROWTH,
+  WAVE_CLEAR_BASE_POINTS,
+  WAVE_CLEAR_PER_WAVE_POINTS,
+} from './config.js';
+import { createRandom } from './random.js';
 
-export const EVENT_HIT = 1;
-export const EVENT_KILL = 2;
-export const EVENT_OVER = 4;
-export const EVENT_WAVE = 8;
-export const EVENT_POWER = 16;
-export const EVENT_SHOT = 32;
+const POWERUP_KINDS = ['shield', 'rapid', 'spread', 'life'];
 
-function dist2(ax, ay, bx, by) {
-  const dx = ax - bx;
-  const dy = ay - by;
-  return dx * dx + dy * dy;
+/** Fresh run state: ship centered, wave 1 queued, score and combo at zero. */
+export function createWorld(seed) {
+  const world = {
+    rng: createRandom(seed),
+    time: 0,
+    score: 0,
+    kills: 0,
+    wave: 0,
+    waveState: 'banner',
+    bannerTimer: 0,
+    spawnQueue: 0,
+    spawnTimer: 0,
+    combo: 0,
+    comboTimer: 0,
+    multiplier: 1,
+    shake: 0,
+    gameOver: false,
+    ship: {
+      x: ARENA_WIDTH / 2,
+      y: ARENA_HEIGHT / 2,
+      vx: 0,
+      vy: 0,
+      angle: -Math.PI / 2,
+      lives: SHIP_START_LIVES,
+      invulnerable: 1.2,
+      fireCooldown: 0,
+      thrusting: false,
+      shieldTimer: 0,
+      rapidTimer: 0,
+      spreadTimer: 0,
+    },
+    bullets: [],
+    enemies: [],
+    particles: [],
+    floaters: [],
+    powerups: [],
+    events: [],
+  };
+  beginWave(world, 1);
+  return world;
 }
 
-export function createWorld(random) {
-  const player = {
-    x: FIELD.width / 2, y: FIELD.height / 2, vx: 0, vy: 0,
-    angle: -Math.PI / 2, invulnerable: 0, fireTimer: 0, alive: true,
+/** Queues a wave: budget of blooms, darts from wave 2, splits from wave 3. */
+export function beginWave(world, waveNumber) {
+  world.wave = waveNumber;
+  world.waveState = 'banner';
+  world.bannerTimer = 1.6;
+  world.spawnQueue = WAVE_BASE_BUDGET + (waveNumber - 1) * WAVE_BUDGET_GROWTH;
+  world.spawnTimer = 0.4;
+  world.events.push({ type: 'wave', wave: waveNumber });
+}
+
+/** Spawn interval shrinks as waves climb, floored so late waves stay fair. */
+export function spawnIntervalForWave(waveNumber) {
+  return Math.max(0.42, 1.15 - waveNumber * 0.07);
+}
+
+/** Picks the next enemy kind for a wave, weighted toward plain blooms. */
+export function pickEnemyKind(world) {
+  const roll = world.rng.next();
+  if (world.wave >= 3 && roll < 0.16) return 'split';
+  if (world.wave >= 2 && roll < 0.42) return 'dart';
+  return 'bloom';
+}
+
+/** Places one enemy just inside a random arena edge, drifting inward. */
+export function spawnEnemy(world, kind) {
+  const stats = ENEMY_STATS[kind];
+  const edge = world.rng.int(0, 3);
+  const along = world.rng.range(0.12, 0.88);
+  let x;
+  let y;
+  if (edge === 0) { x = ARENA_WIDTH * along; y = ARENA_MARGIN + stats.radius; }
+  else if (edge === 1) { x = ARENA_WIDTH * along; y = ARENA_HEIGHT - ARENA_MARGIN - stats.radius; }
+  else if (edge === 2) { x = ARENA_MARGIN + stats.radius; y = ARENA_HEIGHT * along; }
+  else { x = ARENA_WIDTH - ARENA_MARGIN - stats.radius; y = ARENA_HEIGHT * along; }
+  return addEnemy(world, kind, x, y, world.rng.angle());
+}
+
+/** Adds an enemy of a kind at a position with a heading; used by spawns and shots. */
+export function addEnemy(world, kind, x, y, heading) {
+  const stats = ENEMY_STATS[kind];
+  const enemy = {
+    kind,
+    x,
+    y,
+    vx: Math.cos(heading) * stats.speed,
+    vy: Math.sin(heading) * stats.speed,
+    radius: stats.radius,
+    hitPoints: stats.hitPoints,
+    score: stats.score,
+    spin: world.rng.range(-1.6, 1.6),
+    rotation: world.rng.angle(),
+    wobblePhase: world.rng.angle(),
+    age: 0,
   };
-  const blooms = [];
-  for (let i = 0; i < POOL.blooms; i += 1) {
-    blooms.push({ active: false, kind: KIND_HEX, x: 0, y: 0, vx: 0, vy: 0, radius: 0, hp: 0, angle: 0, spin: 0 });
-  }
-  const bullets = [];
-  for (let i = 0; i < POOL.bullets; i += 1) {
-    bullets.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0 });
-  }
-  const particles = [];
-  for (let i = 0; i < POOL.particles; i += 1) {
-    particles.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, maxLife: 1, size: 2, colour: '#ffffff' });
-  }
-  const texts = [];
-  for (let i = 0; i < POOL.texts; i += 1) {
-    texts.push({ active: false, x: 0, y: 0, life: 0, str: '', colour: '#ffffff', size: 18 });
-  }
-  const powers = [];
-  for (let i = 0; i < POOL.powers; i += 1) {
-    powers.push({ active: false, kind: 'shield', x: 0, y: 0, vx: 0, vy: 0, life: 0 });
-  }
+  world.enemies.push(enemy);
+  return enemy;
+}
 
-  const state = {
-    player, blooms, bullets, particles, texts, powers,
-    score: 0, lives: LIVES, wave: 1, combo: 1, comboTimer: 0,
-    waveState: 'spawning', spawnQueue: [], spawnTimer: 0, bannerTimer: 0,
-    shake: 0, elapsed: 0, kills: 0,
-    shield: false, rapidTimer: 0, spreadTimer: 0,
-  };
-
-  function free(pool) {
-    for (let i = 0; i < pool.length; i += 1) if (!pool[i].active) return pool[i];
-    return null;
+/** Emits a burst of short-lived sparks; purely cosmetic, capped for speed. */
+export function spawnBurst(world, x, y, color, count, speed) {
+  for (let i = 0; i < count && world.particles.length < 420; i++) {
+    const angle = world.rng.angle();
+    const velocity = world.rng.range(speed * 0.25, speed);
+    world.particles.push({
+      x,
+      y,
+      vx: Math.cos(angle) * velocity,
+      vy: Math.sin(angle) * velocity,
+      life: world.rng.range(0.25, 0.8),
+      maxLife: 0.8,
+      color,
+      size: world.rng.range(1.6, 3.6),
+    });
   }
+}
 
-  function burst(x, y, colour, count, speed) {
-    for (let i = 0; i < count; i += 1) {
-      const p = free(particles);
-      if (p === null) return;
-      const a = random() * Math.PI * 2;
-      const v = speed * (0.3 + random() * 0.7);
-      p.active = true;
-      p.x = x; p.y = y;
-      p.vx = Math.cos(a) * v; p.vy = Math.sin(a) * v;
-      p.maxLife = 0.4 + random() * 0.5;
-      p.life = p.maxLife;
-      p.size = 2 + random() * 3;
-      p.colour = colour;
+/** Adds a floating score label that rises and fades. */
+export function addFloater(world, x, y, text, color) {
+  world.floaters.push({ x, y, text, color, life: 0.9, maxLife: 0.9 });
+}
+
+/** Rolls a powerup drop at a kill position. */
+export function maybeDropPowerup(world, x, y) {
+  if (!world.rng.chance(POWERUP_DROP_CHANCE)) return;
+  world.powerups.push({
+    kind: world.rng.pick(POWERUP_KINDS),
+    x,
+    y,
+    vx: world.rng.range(-30, 30),
+    vy: world.rng.range(-30, 30),
+    life: POWERUP_LIFE_SECONDS,
+    pulse: world.rng.angle(),
+  });
+}
+
+/** Applies a collected powerup to the ship and announces it. */
+export function applyPowerup(world, kind) {
+  const ship = world.ship;
+  if (kind === 'shield') ship.shieldTimer = SHIELD_SECONDS;
+  else if (kind === 'rapid') ship.rapidTimer = RAPID_SECONDS;
+  else if (kind === 'spread') ship.spreadTimer = SPREAD_SECONDS;
+  else if (kind === 'life') {
+    if (ship.lives < SHIP_MAX_LIVES) ship.lives += 1;
+    else world.score += LIFE_OVERFLOW_POINTS;
+  }
+  world.events.push({ type: 'pickup', kind });
+  addFloater(world, ship.x, ship.y - 26, kind.toUpperCase(), '#eaf6ff');
+}
+
+/** Multiplier earned by the current combo chain. */
+export function multiplierForCombo(combo) {
+  return Math.min(MAX_MULTIPLIER, 1 + Math.floor(combo / COMBO_PER_MULTIPLIER));
+}
+
+/** Scores a kill: combo grows, points scale, splits burst into shards. */
+export function destroyEnemy(world, enemy) {
+  world.kills += 1;
+  world.combo += 1;
+  world.comboTimer = COMBO_WINDOW_SECONDS;
+  const previousMultiplier = world.multiplier;
+  world.multiplier = multiplierForCombo(world.combo);
+  if (world.multiplier > previousMultiplier) {
+    addFloater(world, world.ship.x, world.ship.y - 44, `MULTIPLIER x${world.multiplier}`, '#4dffb8');
+    world.events.push({ type: 'multiplier', multiplier: world.multiplier });
+  }
+  const points = enemy.score * world.multiplier;
+  world.score += points;
+  addFloater(world, enemy.x, enemy.y - enemy.radius, `+${points}`, '#ffe66d');
+  const colorByKind = { bloom: '#ff4fd8', dart: '#ff7847', split: '#b26bff', shard: '#ff8ef5' };
+  spawnBurst(world, enemy.x, enemy.y, colorByKind[enemy.kind], enemy.kind === 'split' ? 26 : 14, 260);
+  world.shake = Math.min(9, world.shake + (enemy.kind === 'split' ? 3.4 : 1.6));
+  world.events.push({ type: 'boom', kind: enemy.kind });
+  if (enemy.kind === 'split') {
+    for (let i = 0; i < 3; i++) {
+      const shard = addEnemy(world, 'shard', enemy.x, enemy.y, (i / 3) * Math.PI * 2 + world.rng.range(-0.4, 0.4));
+      shard.vx *= 1.5;
+      shard.vy *= 1.5;
     }
+  } else if (enemy.kind !== 'shard') {
+    maybeDropPowerup(world, enemy.x, enemy.y);
   }
+}
 
-  function floatText(x, y, str, colour, size) {
-    const t = free(texts);
-    if (t === null) return;
-    t.active = true;
-    t.x = x; t.y = y;
-    t.life = 1.0;
-    t.str = str; t.colour = colour; t.size = size;
+/** Costs the ship a life (or its shield) after an enemy collision. */
+export function hitShip(world) {
+  const ship = world.ship;
+  if (ship.shieldTimer > 0) {
+    ship.shieldTimer = 0;
+    ship.invulnerable = Math.max(ship.invulnerable, 1.1);
+    spawnBurst(world, ship.x, ship.y, '#4dffb8', 22, 300);
+    world.events.push({ type: 'shieldPop' });
+    return;
   }
-
-  function pickKind() {
-    const roll = random();
-    const dartW = state.wave >= 2 ? 0.22 + 0.03 * state.wave : 0;
-    const splitW = state.wave >= 3 ? 0.18 + 0.02 * state.wave : 0;
-    if (roll < dartW) return KIND_DART;
-    if (roll < dartW + splitW) return KIND_SPLIT;
-    return KIND_HEX;
+  ship.lives -= 1;
+  world.combo = 0;
+  world.comboTimer = 0;
+  world.multiplier = 1;
+  world.shake = 14;
+  spawnBurst(world, ship.x, ship.y, '#7df9ff', 34, 380);
+  world.events.push({ type: 'hit', lives: ship.lives });
+  if (ship.lives <= 0) {
+    world.gameOver = true;
+    world.events.push({ type: 'gameover', score: world.score });
+    return;
   }
+  ship.x = ARENA_WIDTH / 2;
+  ship.y = ARENA_HEIGHT / 2;
+  ship.vx = 0;
+  ship.vy = 0;
+  ship.invulnerable = RESPAWN_INVULNERABLE_SECONDS;
+}
 
-  function buildWave() {
-    state.spawnQueue.length = 0;
-    const count = Math.min(40, WAVE.base + WAVE.perWave * (state.wave - 1));
-    for (let i = 0; i < count; i += 1) state.spawnQueue.push(pickKind());
-    state.spawnTimer = 0.6;
-    state.waveState = 'spawning';
+/** Fires one volley toward the aim point; spread adds two angled bullets. */
+export function fireVolley(world, aimX, aimY) {
+  const ship = world.ship;
+  const baseAngle = Math.atan2(aimY - ship.y, aimX - ship.x);
+  const angles = ship.spreadTimer > 0
+    ? [baseAngle - SPREAD_ANGLE_RADIANS, baseAngle, baseAngle + SPREAD_ANGLE_RADIANS]
+    : [baseAngle];
+  for (const angle of angles) {
+    world.bullets.push({
+      x: ship.x + Math.cos(angle) * (SHIP_RADIUS + 4),
+      y: ship.y + Math.sin(angle) * (SHIP_RADIUS + 4),
+      vx: Math.cos(angle) * BULLET_SPEED + ship.vx * 0.25,
+      vy: Math.sin(angle) * BULLET_SPEED + ship.vy * 0.25,
+      life: BULLET_LIFE_SECONDS,
+    });
   }
+  ship.fireCooldown = ship.rapidTimer > 0 ? RAPID_FIRE_INTERVAL_SECONDS : FIRE_INTERVAL_SECONDS;
+  const muzzleX = ship.x + Math.cos(baseAngle) * (SHIP_RADIUS + 8);
+  const muzzleY = ship.y + Math.sin(baseAngle) * (SHIP_RADIUS + 8);
+  for (let i = 0; i < 2 && world.particles.length < 420; i++) {
+    const sparkAngle = baseAngle + world.rng.range(-0.35, 0.35);
+    world.particles.push({
+      x: muzzleX,
+      y: muzzleY,
+      vx: Math.cos(sparkAngle) * world.rng.range(60, 150),
+      vy: Math.sin(sparkAngle) * world.rng.range(60, 150),
+      life: world.rng.range(0.06, 0.14),
+      maxLife: 0.14,
+      color: '#ffe66d',
+      size: world.rng.range(1.4, 2.4),
+    });
+  }
+  world.events.push({ type: 'shoot' });
+}
 
-  function spawnBloom(kind) {
-    const b = free(blooms);
-    if (b === null) return;
-    const def = BLOOM[kind];
-    // Spawn on a random edge, at least 200px from the ship.
-    let x = 0;
-    let y = 0;
-    for (let tries = 0; tries < 8; tries += 1) {
-      const edge = Math.floor(random() * 4);
-      if (edge === 0) { x = random() * FIELD.width; y = -def.radius - 4; }
-      else if (edge === 1) { x = random() * FIELD.width; y = FIELD.height + def.radius + 4; }
-      else if (edge === 2) { x = -def.radius - 4; y = random() * FIELD.height; }
-      else { x = FIELD.width + def.radius + 4; y = random() * FIELD.height; }
-      if (dist2(x, y, player.x, player.y) > 200 * 200) break;
+function stepShip(world, input, dt) {
+  const ship = world.ship;
+  const thrustX = input.moveX;
+  const thrustY = input.moveY;
+  const thrustLength = Math.hypot(thrustX, thrustY);
+  ship.thrusting = thrustLength > 0.01;
+  if (ship.thrusting) {
+    ship.vx += (thrustX / thrustLength) * SHIP_THRUST * dt;
+    ship.vy += (thrustY / thrustLength) * SHIP_THRUST * dt;
+  }
+  const dragFactor = Math.max(0, 1 - SHIP_DRAG * dt);
+  ship.vx *= dragFactor;
+  ship.vy *= dragFactor;
+  const speed = Math.hypot(ship.vx, ship.vy);
+  if (speed > SHIP_MAX_SPEED) {
+    ship.vx = (ship.vx / speed) * SHIP_MAX_SPEED;
+    ship.vy = (ship.vy / speed) * SHIP_MAX_SPEED;
+  }
+  ship.x += ship.vx * dt;
+  ship.y += ship.vy * dt;
+  const minX = ARENA_MARGIN + SHIP_RADIUS;
+  const maxX = ARENA_WIDTH - ARENA_MARGIN - SHIP_RADIUS;
+  const minY = ARENA_MARGIN + SHIP_RADIUS;
+  const maxY = ARENA_HEIGHT - ARENA_MARGIN - SHIP_RADIUS;
+  if (ship.x < minX) { ship.x = minX; ship.vx = Math.abs(ship.vx) * 0.4; }
+  if (ship.x > maxX) { ship.x = maxX; ship.vx = -Math.abs(ship.vx) * 0.4; }
+  if (ship.y < minY) { ship.y = minY; ship.vy = Math.abs(ship.vy) * 0.4; }
+  if (ship.y > maxY) { ship.y = maxY; ship.vy = -Math.abs(ship.vy) * 0.4; }
+  ship.angle = Math.atan2(input.aimY - ship.y, input.aimX - ship.x);
+  if (ship.thrusting && world.particles.length < 420) {
+    const backAngle = Math.atan2(ship.vy, ship.vx) + Math.PI;
+    world.particles.push({
+      x: ship.x + Math.cos(backAngle) * SHIP_RADIUS,
+      y: ship.y + Math.sin(backAngle) * SHIP_RADIUS,
+      vx: Math.cos(backAngle) * world.rng.range(40, 90),
+      vy: Math.sin(backAngle) * world.rng.range(40, 90),
+      life: world.rng.range(0.2, 0.45),
+      maxLife: 0.45,
+      color: '#ffb347',
+      size: world.rng.range(1.6, 2.8),
+    });
+  }
+  ship.invulnerable = Math.max(0, ship.invulnerable - dt);
+  ship.shieldTimer = Math.max(0, ship.shieldTimer - dt);
+  ship.rapidTimer = Math.max(0, ship.rapidTimer - dt);
+  ship.spreadTimer = Math.max(0, ship.spreadTimer - dt);
+  ship.fireCooldown = Math.max(0, ship.fireCooldown - dt);
+  if (input.firing && ship.fireCooldown <= 0 && !world.gameOver) {
+    fireVolley(world, input.aimX, input.aimY);
+  }
+}
+
+function stepEnemy(world, enemy, dt) {
+  const ship = world.ship;
+  enemy.age += dt;
+  enemy.rotation += enemy.spin * dt;
+  if (enemy.kind === 'dart') {
+    const dx = ship.x - enemy.x;
+    const dy = ship.y - enemy.y;
+    const distance = Math.hypot(dx, dy) || 1;
+    const turn = 2.6 * dt;
+    enemy.vx += (dx / distance) * ENEMY_STATS.dart.speed * turn;
+    enemy.vy += (dy / distance) * ENEMY_STATS.dart.speed * turn;
+    const speed = Math.hypot(enemy.vx, enemy.vy) || 1;
+    const capped = Math.min(speed, ENEMY_STATS.dart.speed * 1.35);
+    enemy.vx = (enemy.vx / speed) * capped;
+    enemy.vy = (enemy.vy / speed) * capped;
+  } else if (enemy.kind === 'bloom' || enemy.kind === 'split') {
+    const toCenterX = ARENA_WIDTH / 2 - enemy.x;
+    const toCenterY = ARENA_HEIGHT / 2 - enemy.y;
+    const distance = Math.hypot(toCenterX, toCenterY) || 1;
+    const pull = enemy.kind === 'bloom' ? 26 : 15;
+    enemy.vx += (toCenterX / distance) * pull * dt;
+    enemy.vy += (toCenterY / distance) * pull * dt;
+    const wobble = Math.sin(world.time * 2.1 + enemy.wobblePhase) * 34 * dt;
+    enemy.vx += -enemy.vy * 0.01 * wobble;
+    enemy.vy += enemy.vx * 0.01 * wobble;
+    const speed = Math.hypot(enemy.vx, enemy.vy) || 1;
+    const cap = ENEMY_STATS[enemy.kind].speed * 1.6;
+    if (speed > cap) {
+      enemy.vx = (enemy.vx / speed) * cap;
+      enemy.vy = (enemy.vy / speed) * cap;
     }
-    const tx = FIELD.width / 2 + (random() - 0.5) * FIELD.width * 0.6;
-    const ty = FIELD.height / 2 + (random() - 0.5) * FIELD.height * 0.6;
-    const dx = tx - x;
-    const dy = ty - y;
-    const len = Math.hypot(dx, dy) || 1;
-    const speed = def.speedMin + random() * (def.speedMax - def.speedMin);
-    b.active = true;
-    b.kind = kind;
-    b.x = x; b.y = y;
-    b.vx = (dx / len) * speed;
-    b.vy = (dy / len) * speed;
-    b.radius = def.radius;
-    b.hp = def.hp;
-    b.angle = random() * Math.PI * 2;
-    b.spin = (random() - 0.5) * 2.4;
+  } else if (enemy.kind === 'shard') {
+    const dragFactor = Math.max(0, 1 - 1.4 * dt);
+    enemy.vx *= dragFactor;
+    enemy.vy *= dragFactor;
+    const dx = ship.x - enemy.x;
+    const dy = ship.y - enemy.y;
+    const distance = Math.hypot(dx, dy) || 1;
+    enemy.vx += (dx / distance) * 42 * dt;
+    enemy.vy += (dy / distance) * 42 * dt;
   }
+  enemy.x += enemy.vx * dt;
+  enemy.y += enemy.vy * dt;
+  const minX = ARENA_MARGIN + enemy.radius;
+  const maxX = ARENA_WIDTH - ARENA_MARGIN - enemy.radius;
+  const minY = ARENA_MARGIN + enemy.radius;
+  const maxY = ARENA_HEIGHT - ARENA_MARGIN - enemy.radius;
+  if (enemy.x < minX) { enemy.x = minX; enemy.vx = Math.abs(enemy.vx); }
+  if (enemy.x > maxX) { enemy.x = maxX; enemy.vx = -Math.abs(enemy.vx); }
+  if (enemy.y < minY) { enemy.y = minY; enemy.vy = Math.abs(enemy.vy); }
+  if (enemy.y > maxY) { enemy.y = maxY; enemy.vy = -Math.abs(enemy.vy); }
+}
 
-  function dropPower(x, y) {
-    if (random() > POWER.dropChance) return;
-    const p = free(powers);
-    if (p === null) return;
-    const roll = random();
-    p.kind = roll < POWER.lifeChance ? 'life' : roll < 0.4 ? 'shield' : roll < 0.7 ? 'rapid' : 'spread';
-    p.active = true;
-    p.x = x; p.y = y;
-    p.vx = (random() - 0.5) * 40;
-    p.vy = 30 + random() * 30;
-    p.life = 9;
-  }
-
-  function killBloom(b, award) {
-    b.active = false;
-    const def = BLOOM[b.kind];
-    burst(b.x, b.y, def.colour, b.kind === KIND_HEX ? 18 : 12, 260);
-    burst(b.x, b.y, '#ffffff', 6, 160);
-    if (award) {
-      const points = def.score * state.combo;
-      state.score += points;
-      state.kills += 1;
-      floatText(b.x, b.y - 10, `+${points}`, state.combo >= 3 ? '#f2c94c' : '#eef1f5', state.combo >= 3 ? 22 : 17);
-      state.combo = Math.min(COMBO.max, state.combo + 1);
-      state.comboTimer = COMBO.window;
-      dropPower(b.x, b.y);
-    }
-    if (b.kind === KIND_SPLIT) {
-      for (let i = 0; i < 3; i += 1) {
-        const s = free(blooms);
-        if (s === null) break;
-        const sd = BLOOM.shard;
-        const a = (i / 3) * Math.PI * 2 + random() * 0.6;
-        const sp = sd.speedMin + random() * (sd.speedMax - sd.speedMin);
-        s.active = true;
-        s.kind = KIND_SHARD;
-        s.x = b.x; s.y = b.y;
-        s.vx = Math.cos(a) * sp;
-        s.vy = Math.sin(a) * sp;
-        s.radius = sd.radius;
-        s.hp = sd.hp;
-        s.angle = random() * Math.PI * 2;
-        s.spin = (random() - 0.5) * 5;
+/** Gentle pairwise push so enemies read as separate threats, not a stack. */
+function separateEnemies(world) {
+  const enemies = world.enemies;
+  for (let i = 0; i < enemies.length; i++) {
+    for (let j = i + 1; j < enemies.length; j++) {
+      const a = enemies[i];
+      const b = enemies[j];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const minimum = (a.radius + b.radius) * 0.82;
+      const distanceSquared = dx * dx + dy * dy;
+      if (distanceSquared > 0.01 && distanceSquared < minimum * minimum) {
+        const distance = Math.sqrt(distanceSquared);
+        const push = ((minimum - distance) / distance) * 0.5;
+        a.x -= dx * push;
+        a.y -= dy * push;
+        b.x += dx * push;
+        b.y += dy * push;
       }
     }
   }
+}
 
-  function fireBullet(angle) {
-    const b = free(bullets);
-    if (b === null) return;
-    const nx = player.x + Math.cos(angle) * (PLAYER.radius + 8);
-    const ny = player.y + Math.sin(angle) * (PLAYER.radius + 8);
-    b.active = true;
-    b.x = nx; b.y = ny;
-    b.vx = Math.cos(angle) * PLAYER.bulletSpeed + player.vx * 0.4;
-    b.vy = Math.sin(angle) * PLAYER.bulletSpeed + player.vy * 0.4;
-    b.life = PLAYER.bulletLife;
-  }
-
-  function applyPower(kind) {
-    if (kind === 'life') {
-      if (state.lives < 3) {
-        state.lives += 1;
-        floatText(player.x, player.y - 30, '+1 SHIP', '#4ff2e4', 22);
-      } else {
-        state.score += 500;
-        floatText(player.x, player.y - 30, '+500', '#f2c94c', 22);
-      }
-    } else if (kind === 'shield') {
-      state.shield = true;
-      floatText(player.x, player.y - 30, 'SHIELD', '#4fc3f7', 20);
-    } else if (kind === 'rapid') {
-      state.rapidTimer = POWER.rapidSeconds;
-      floatText(player.x, player.y - 30, 'RAPID FIRE', '#ffb02e', 20);
-    } else if (kind === 'spread') {
-      state.spreadTimer = POWER.spreadSeconds;
-      floatText(player.x, player.y - 30, 'SPREAD SHOT', '#b06bff', 20);
-    }
-  }
-
-  function hitPlayer() {
-    if (state.shield) {
-      state.shield = false;
-      burst(player.x, player.y, '#4fc3f7', 26, 320);
-      state.shake = Math.max(state.shake, 10);
-      return EVENT_HIT;
-    }
-    state.lives -= 1;
-    burst(player.x, player.y, '#4ff2e4', 34, 380);
-    burst(player.x, player.y, '#ffffff', 10, 220);
-    state.shake = 16;
-    player.x = FIELD.width / 2;
-    player.y = FIELD.height / 2;
-    player.vx = 0;
-    player.vy = 0;
-    player.invulnerable = PLAYER.invulnerable;
-    if (state.lives <= 0) {
-      player.alive = false;
-      return EVENT_HIT | EVENT_OVER;
-    }
-    return EVENT_HIT;
-  }
-
-  function reset() {
-    player.x = FIELD.width / 2;
-    player.y = FIELD.height / 2;
-    player.vx = 0;
-    player.vy = 0;
-    player.angle = -Math.PI / 2;
-    player.invulnerable = 0;
-    player.fireTimer = 0;
-    player.alive = true;
-    for (const b of blooms) b.active = false;
-    for (const b of bullets) b.active = false;
-    for (const p of particles) p.active = false;
-    for (const t of texts) t.active = false;
-    for (const p of powers) p.active = false;
-    state.score = 0;
-    state.lives = LIVES;
-    state.wave = 1;
-    state.combo = 1;
-    state.comboTimer = 0;
-    state.shake = 0;
-    state.elapsed = 0;
-    state.kills = 0;
-    state.shield = false;
-    state.rapidTimer = 0;
-    state.spreadTimer = 0;
-    state.bannerTimer = 1.6;
-    buildWave();
-  }
-
-  /**
-   * One fixed step. `control` is { thrust: {x, y}, aim: {x, y}, firing: bool }.
-   * With `harmless` set (the title screen's backdrop) things drift but nothing
-   * touches the ship and nothing scores.
-   */
-  function step(dt, control, harmless) {
-    let events = 0;
-    state.elapsed += dt;
-    if (state.comboTimer > 0) {
-      state.comboTimer -= dt;
-      if (state.comboTimer <= 0) state.combo = 1;
-    }
-    if (state.rapidTimer > 0) state.rapidTimer -= dt;
-    if (state.spreadTimer > 0) state.spreadTimer -= dt;
-    if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 30);
-    if (state.bannerTimer > 0) state.bannerTimer -= dt;
-
-    // Ship: thrust with inertia, aim at the pointer, fire on command.
-    if (player.alive && !harmless) {
-      player.vx += control.thrust.x * PLAYER.accel * dt;
-      player.vy += control.thrust.y * PLAYER.accel * dt;
-      const damp = Math.exp(-PLAYER.damping * dt);
-      player.vx *= damp;
-      player.vy *= damp;
-      const speed = Math.hypot(player.vx, player.vy);
-      if (speed > PLAYER.maxSpeed) {
-        player.vx = (player.vx / speed) * PLAYER.maxSpeed;
-        player.vy = (player.vy / speed) * PLAYER.maxSpeed;
-      }
-      player.x = Math.min(FIELD.width - PLAYER.radius, Math.max(PLAYER.radius, player.x + player.vx * dt));
-      player.y = Math.min(FIELD.height - PLAYER.radius, Math.max(PLAYER.radius, player.y + player.vy * dt));
-      player.angle = Math.atan2(control.aim.y - player.y, control.aim.x - player.x);
-      if (player.invulnerable > 0) player.invulnerable -= dt;
-      player.fireTimer -= dt;
-      if (control.firing && player.fireTimer <= 0) {
-        player.fireTimer = state.rapidTimer > 0 ? PLAYER.fireInterval / 2 : PLAYER.fireInterval;
-        if (state.spreadTimer > 0) {
-          fireBullet(player.angle - 0.19);
-          fireBullet(player.angle);
-          fireBullet(player.angle + 0.19);
+function stepCollisions(world) {
+  const ship = world.ship;
+  for (let b = world.bullets.length - 1; b >= 0; b--) {
+    const bullet = world.bullets[b];
+    let consumed = false;
+    for (let e = world.enemies.length - 1; e >= 0; e--) {
+      const enemy = world.enemies[e];
+      const dx = bullet.x - enemy.x;
+      const dy = bullet.y - enemy.y;
+      const reach = enemy.radius + BULLET_RADIUS;
+      if (dx * dx + dy * dy <= reach * reach) {
+        consumed = true;
+        enemy.hitPoints -= 1;
+        spawnBurst(world, bullet.x, bullet.y, '#ffe66d', 3, 140);
+        if (enemy.hitPoints <= 0) {
+          world.enemies.splice(e, 1);
+          destroyEnemy(world, enemy);
         } else {
-          fireBullet(player.angle);
+          world.events.push({ type: 'chip' });
         }
-        events |= EVENT_SHOT;
+        break;
       }
     }
-
-    // Waves: spawn the queue, then wait for the field to clear.
-    if (!harmless) {
-      if (state.waveState === 'spawning') {
-        state.spawnTimer -= dt;
-        if (state.spawnTimer <= 0 && state.spawnQueue.length > 0) {
-          spawnBloom(state.spawnQueue.shift());
-          state.spawnTimer = WAVE.spawnGap;
-        }
-        if (state.spawnQueue.length === 0) state.waveState = 'fighting';
-      } else if (state.waveState === 'fighting') {
-        let any = false;
-        for (const b of blooms) if (b.active) { any = true; break; }
-        if (!any) {
-          state.score += WAVE.clearBonus;
-          floatText(FIELD.width / 2, FIELD.height / 2 - 60, `WAVE ${state.wave} CLEAR  +${WAVE.clearBonus}`, '#f2c94c', 26);
-          state.waveState = 'clear';
-          state.bannerTimer = 2.0;
-          events |= EVENT_WAVE;
-        }
-      } else if (state.waveState === 'clear' && state.bannerTimer <= 0) {
-        state.wave = Math.min(WAVE.max, state.wave + 1);
-        state.bannerTimer = 1.6;
-        buildWave();
-      }
-    } else if (state.waveState !== 'spawning' && state.spawnQueue.length === 0) {
-      // Title backdrop: keep a gentle drift going forever.
-      let any = false;
-      for (const b of blooms) if (b.active) { any = true; break; }
-      if (!any) {
-        state.wave = 1;
-        buildWave();
-      }
-    }
-    if (harmless && state.waveState === 'spawning') {
-      state.spawnTimer -= dt;
-      if (state.spawnTimer <= 0 && state.spawnQueue.length > 0) {
-        spawnBloom(state.spawnQueue.shift());
-        state.spawnTimer = WAVE.spawnGap * 2;
-      }
-      if (state.spawnQueue.length === 0) state.waveState = 'fighting';
-    }
-
-    // Blooms drift, spin and bounce; darts steer toward the ship.
-    for (const b of blooms) {
-      if (!b.active) continue;
-      if (b.kind === KIND_DART && player.alive && !harmless) {
-        const dx = player.x - b.x;
-        const dy = player.y - b.y;
-        const len = Math.hypot(dx, dy) || 1;
-        b.vx += (dx / len) * 300 * dt;
-        b.vy += (dy / len) * 300 * dt;
-        const sp = Math.hypot(b.vx, b.vy);
-        const cap = BLOOM.dart.speedMax;
-        if (sp > cap) { b.vx = (b.vx / sp) * cap; b.vy = (b.vy / sp) * cap; }
-      }
-      b.x += b.vx * dt;
-      b.y += b.vy * dt;
-      b.angle += b.spin * dt;
-      if (b.x < b.radius) { b.x = b.radius; b.vx = Math.abs(b.vx); }
-      if (b.x > FIELD.width - b.radius) { b.x = FIELD.width - b.radius; b.vx = -Math.abs(b.vx); }
-      if (b.y < b.radius) { b.y = b.radius; b.vy = Math.abs(b.vy); }
-      if (b.y > FIELD.height - b.radius) { b.y = FIELD.height - b.radius; b.vy = -Math.abs(b.vy); }
-    }
-
-    // Bullets fly and die.
-    for (const b of bullets) {
-      if (!b.active) continue;
-      b.x += b.vx * dt;
-      b.y += b.vy * dt;
-      b.life -= dt;
-      if (b.life <= 0 || b.x < -20 || b.x > FIELD.width + 20 || b.y < -20 || b.y > FIELD.height + 20) b.active = false;
-    }
-
-    // Bullets hit blooms.
-    for (const b of bullets) {
-      if (!b.active) continue;
-      for (const m of blooms) {
-        if (!m.active) continue;
-        const rr = m.radius + 5;
-        if (dist2(b.x, b.y, m.x, m.y) < rr * rr) {
-          b.active = false;
-          m.hp -= 1;
-          burst(b.x, b.y, '#ffe66d', 4, 120);
-          if (m.hp <= 0) {
-            killBloom(m, !harmless);
-            if (!harmless) events |= EVENT_KILL;
-          }
-          break;
-        }
-      }
-    }
-
-    // Blooms hit the ship.
-    if (player.alive && !harmless && player.invulnerable <= 0) {
-      for (const m of blooms) {
-        if (!m.active) continue;
-        const rr = m.radius + PLAYER.radius - 4;
-        if (dist2(m.x, m.y, player.x, player.y) < rr * rr) {
-          killBloom(m, false);
-          events |= hitPlayer();
-          break;
-        }
-      }
-    }
-
-    // Power-ups drift, and the ship collects them.
-    for (const p of powers) {
-      if (!p.active) continue;
-      p.life -= dt;
-      if (p.life <= 0) { p.active = false; continue; }
-      if (player.alive && !harmless) {
-        const dx = player.x - p.x;
-        const dy = player.y - p.y;
-        const d = Math.hypot(dx, dy);
-        if (d < 130 && d > 1) {
-          p.vx += (dx / d) * 420 * dt;
-          p.vy += (dy / d) * 420 * dt;
-        }
-      }
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      if (player.alive && !harmless) {
-        const rr = POWER.magnetRadius + PLAYER.radius;
-        if (dist2(p.x, p.y, player.x, player.y) < rr * rr) {
-          p.active = false;
-          applyPower(p.kind);
-          events |= EVENT_POWER;
-        }
-      }
-    }
-
-    // Particles and floating texts fade.
-    for (const p of particles) {
-      if (!p.active) continue;
-      p.life -= dt;
-      if (p.life <= 0) { p.active = false; continue; }
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.vx *= Math.exp(-2.2 * dt);
-      p.vy *= Math.exp(-2.2 * dt);
-    }
-    for (const t of texts) {
-      if (!t.active) continue;
-      t.life -= dt;
-      t.y -= 34 * dt;
-      if (t.life <= 0) t.active = false;
-    }
-
-    return events;
+    if (consumed) world.bullets.splice(b, 1);
   }
+  if (!world.gameOver && ship.invulnerable <= 0) {
+    for (let e = world.enemies.length - 1; e >= 0; e--) {
+      const enemy = world.enemies[e];
+      const dx = ship.x - enemy.x;
+      const dy = ship.y - enemy.y;
+      const reach = enemy.radius + SHIP_RADIUS - 3;
+      if (dx * dx + dy * dy <= reach * reach) {
+        world.enemies.splice(e, 1);
+        spawnBurst(world, enemy.x, enemy.y, '#ff7847', 12, 240);
+        hitShip(world);
+        break;
+      }
+    }
+  }
+  for (let p = world.powerups.length - 1; p >= 0; p--) {
+    const powerup = world.powerups[p];
+    const dx = ship.x - powerup.x;
+    const dy = ship.y - powerup.y;
+    const reach = POWERUP_RADIUS + SHIP_RADIUS + 6;
+    if (!world.gameOver && dx * dx + dy * dy <= reach * reach) {
+      world.powerups.splice(p, 1);
+      applyPowerup(world, powerup.kind);
+      spawnBurst(world, powerup.x, powerup.y, '#eaf6ff', 10, 180);
+    }
+  }
+}
 
-  return { state, reset, step };
+/** Advances the whole simulation by one fixed step. */
+export function stepWorld(world, input, dt) {
+  if (world.gameOver) {
+    stepCosmetics(world, dt);
+    return;
+  }
+  world.time += dt;
+  if (world.waveState === 'banner') {
+    world.bannerTimer -= dt;
+    if (world.bannerTimer <= 0) world.waveState = 'fighting';
+  } else if (world.spawnQueue > 0) {
+    world.spawnTimer -= dt;
+    if (world.spawnTimer <= 0) {
+      spawnEnemy(world, pickEnemyKind(world));
+      world.spawnQueue -= 1;
+      world.spawnTimer = spawnIntervalForWave(world.wave);
+    }
+  } else if (world.enemies.length === 0) {
+    const bonus = WAVE_CLEAR_BASE_POINTS + world.wave * WAVE_CLEAR_PER_WAVE_POINTS;
+    world.score += bonus;
+    addFloater(world, ARENA_WIDTH / 2, ARENA_HEIGHT / 2 - 60, `WAVE BONUS +${bonus}`, '#4dffb8');
+    world.events.push({ type: 'clear', wave: world.wave, bonus });
+    beginWave(world, world.wave + 1);
+  }
+  if (world.comboTimer > 0) {
+    world.comboTimer -= dt;
+    if (world.comboTimer <= 0) {
+      world.combo = 0;
+      world.multiplier = 1;
+    }
+  }
+  stepShip(world, input, dt);
+  for (const enemy of world.enemies) stepEnemy(world, enemy, dt);
+  separateEnemies(world);
+  for (let i = world.bullets.length - 1; i >= 0; i--) {
+    const bullet = world.bullets[i];
+    bullet.x += bullet.vx * dt;
+    bullet.y += bullet.vy * dt;
+    bullet.life -= dt;
+    if (bullet.life <= 0 || bullet.x < ARENA_MARGIN || bullet.x > ARENA_WIDTH - ARENA_MARGIN || bullet.y < ARENA_MARGIN || bullet.y > ARENA_HEIGHT - ARENA_MARGIN) {
+      world.bullets.splice(i, 1);
+    }
+  }
+  for (let i = world.powerups.length - 1; i >= 0; i--) {
+    const powerup = world.powerups[i];
+    powerup.x += powerup.vx * dt;
+    powerup.y += powerup.vy * dt;
+    powerup.vx *= Math.max(0, 1 - 1.2 * dt);
+    powerup.vy *= Math.max(0, 1 - 1.2 * dt);
+    powerup.life -= dt;
+    if (powerup.life <= 0) world.powerups.splice(i, 1);
+  }
+  stepCollisions(world);
+  stepCosmetics(world, dt);
+}
+
+/** Particles, floaters and screen shake keep moving even after game over. */
+export function stepCosmetics(world, dt) {
+  world.shake = Math.max(0, world.shake - dt * 26);
+  for (let i = world.particles.length - 1; i >= 0; i--) {
+    const particle = world.particles[i];
+    particle.x += particle.vx * dt;
+    particle.y += particle.vy * dt;
+    particle.vx *= Math.max(0, 1 - 2.4 * dt);
+    particle.vy *= Math.max(0, 1 - 2.4 * dt);
+    particle.life -= dt;
+    if (particle.life <= 0) world.particles.splice(i, 1);
+  }
+  for (let i = world.floaters.length - 1; i >= 0; i--) {
+    const floater = world.floaters[i];
+    floater.y -= 44 * dt;
+    floater.life -= dt;
+    if (floater.life <= 0) world.floaters.splice(i, 1);
+  }
+}
+
+/** Drains the events queued since the last step (audio and banner cues). */
+export function takeEvents(world) {
+  const events = world.events;
+  world.events = [];
+  return events;
 }

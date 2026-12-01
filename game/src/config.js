@@ -1,75 +1,66 @@
-// VOIDBLOOM tuning: every number and colour in one place.
-// The playfield is a fixed 1280x720 logical area; the renderer scales it to the
-// window, so no rule below depends on the screen size.
-export const FIELD = { width: 1280, height: 720 };
+// VOIDBLOOM tuning constants: arena size, ship handling, enemy stats,
+// scoring and the neon palette every other module draws from.
 
-/** The simulation's fixed step, in seconds: 60 updates a second whatever the display's rate. */
-export const STEP = 1 / 60;
+export const ARENA_WIDTH = 1280;
+export const ARENA_HEIGHT = 720;
+export const ARENA_MARGIN = 26;
+export const STEP_SECONDS = 1 / 60;
 
-export const PLAYER = {
-  radius: 14,
-  accel: 980,
-  maxSpeed: 430,
-  damping: 1.9,
-  fireInterval: 0.16,
-  bulletSpeed: 740,
-  bulletLife: 0.9,
-  invulnerable: 2.0,
+export const SHIP_RADIUS = 14;
+export const SHIP_THRUST = 1500;
+export const SHIP_DRAG = 1.9;
+export const SHIP_MAX_SPEED = 430;
+export const SHIP_START_LIVES = 3;
+export const SHIP_MAX_LIVES = 5;
+export const RESPAWN_INVULNERABLE_SECONDS = 2.2;
+
+export const BULLET_SPEED = 760;
+export const BULLET_RADIUS = 4;
+export const BULLET_LIFE_SECONDS = 0.85;
+export const FIRE_INTERVAL_SECONDS = 0.155;
+export const RAPID_FIRE_INTERVAL_SECONDS = 0.068;
+export const SPREAD_ANGLE_RADIANS = 0.145;
+
+export const COMBO_WINDOW_SECONDS = 2.3;
+export const COMBO_PER_MULTIPLIER = 8;
+export const MAX_MULTIPLIER = 5;
+
+export const POWERUP_DROP_CHANCE = 0.13;
+export const POWERUP_RADIUS = 13;
+export const POWERUP_LIFE_SECONDS = 9;
+export const SHIELD_SECONDS = 7;
+export const RAPID_SECONDS = 8;
+export const SPREAD_SECONDS = 10;
+export const LIFE_OVERFLOW_POINTS = 500;
+
+export const ENEMY_STATS = {
+  bloom: { radius: 19, hitPoints: 1, score: 100, speed: 62 },
+  dart: { radius: 12, hitPoints: 1, score: 150, speed: 168 },
+  split: { radius: 25, hitPoints: 2, score: 200, speed: 44 },
+  shard: { radius: 9, hitPoints: 1, score: 50, speed: 190 },
 };
 
-export const LIVES = 3;
-export const MAX_LIVES = 3;
-
-/** Bloom kinds: hexagons drift, triangles dart at you, diamonds split into shards. */
-export const BLOOM = {
-  hex: { radius: 26, hp: 3, speedMin: 42, speedMax: 72, score: 50, sides: 6, colour: '#ff5d8f' },
-  dart: { radius: 16, hp: 1, speedMin: 140, speedMax: 195, score: 100, sides: 3, colour: '#ffb02e' },
-  split: { radius: 22, hp: 2, speedMin: 58, speedMax: 92, score: 150, sides: 4, colour: '#b06bff' },
-  shard: { radius: 10, hp: 1, speedMin: 150, speedMax: 230, score: 25, sides: 3, colour: '#c9a2ff' },
-};
-
-/** Wave n spawns this many blooms, composed by the weights below. */
-export const WAVE = {
-  base: 5,
-  perWave: 2,
-  spawnGap: 0.45,
-  clearBonus: 250,
-  max: 99,
-};
-
-/** Combo: kills inside this window raise the multiplier, up to COMBO_MAX. */
-export const COMBO = { window: 2.5, max: 8 };
-
-/** Power-up drops: chance per bloom killed, and how long each lasts. */
-export const POWER = {
-  dropChance: 0.12,
-  lifeChance: 0.02,
-  shieldSeconds: 12,
-  rapidSeconds: 8,
-  spreadSeconds: 10,
-  magnetRadius: 26,
-};
-
-/** Pools: allocated once at boot, nothing allocates in the hot loop. */
-export const POOL = { blooms: 96, bullets: 128, particles: 420, texts: 24, powers: 12 };
+export const WAVE_BASE_BUDGET = 7;
+export const WAVE_BUDGET_GROWTH = 3;
+export const WAVE_CLEAR_BASE_POINTS = 200;
+export const WAVE_CLEAR_PER_WAVE_POINTS = 50;
 
 export const PALETTE = {
-  backdrop: '#07060f',
-  nebulaA: '#1a0b2e',
-  nebulaB: '#0b1e33',
-  nebulaC: '#2e0b1e',
-  star: '#cfe4ff',
-  player: '#4ff2e4',
-  playerCore: '#eafffb',
+  backgroundTop: '#050816',
+  backgroundBottom: '#0b1030',
+  grid: 'rgba(64, 224, 255, 0.07)',
+  arenaEdge: '#2de2ff',
+  ship: '#7df9ff',
+  shipCore: '#e8feff',
   bullet: '#ffe66d',
-  panel: '#101527',
-  text: '#eef1f5',
-  muted: '#8b93a3',
-  accent: '#ff5d8f',
-  gold: '#f2c94c',
+  bloom: '#ff4fd8',
+  dart: '#ff7847',
+  split: '#b26bff',
+  shard: '#ff8ef5',
+  shield: '#4dffb8',
+  rapid: '#ffd24d',
+  spread: '#4dc9ff',
+  life: '#ff5d7a',
+  text: '#eaf6ff',
+  dimText: '#8fb8d8',
 };
-
-export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
-
-/** Where the best score is kept between visits (this browser only). */
-export const BEST_KEY = 'voidbloom.best';

@@ -1,123 +1,103 @@
-// Synthesised sound: no audio files, everything is oscillators and filtered noise
-// through one WebAudio context, created lazily on the first user gesture. Every
-// call is a no-op until then, so staged screenshots stay silent and safe.
-const BASSLINE = [55, 0, 55, 65.41, 55, 0, 49, 58.27];
-const STEP_SECONDS = 60 / 132 / 2;
+// VOIDBLOOM sound: tiny WebAudio synth blips, no audio files. The context
+// is created lazily on the first user gesture so browsers never block it,
+// and every cue is a short oscillator or noise burst shaped by an envelope.
 
+/** Creates the sound engine; call unlock() from a click or key press. */
 export function createAudio() {
-  let ctx = null;
+  let context = null;
   let master = null;
-  let noiseBuffer = null;
   let muted = false;
-  let musicTimer = 0;
-  let nextNoteTime = 0;
-  let noteIndex = 0;
 
-  function ensure() {
-    if (ctx !== null) return true;
-    try {
-      const AC = window.AudioContext ?? window.webkitAudioContext;
-      if (!AC) return false;
-      ctx = new AC();
-      master = ctx.createGain();
-      master.gain.value = muted ? 0 : 0.5;
-      master.connect(ctx.destination);
-      const len = ctx.sampleRate * 0.5;
-      noiseBuffer = ctx.createBuffer(1, len, ctx.sampleRate);
-      const data = noiseBuffer.getChannelData(0);
-      for (let i = 0; i < len; i += 1) data[i] = Math.random() * 2 - 1;
-      return true;
-    } catch {
-      ctx = null;
-      return false;
+  function unlock() {
+    if (context !== null) {
+      if (context.state === 'suspended') context.resume();
+      return;
     }
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) return;
+    context = new AudioCtor();
+    master = context.createGain();
+    master.gain.value = 0.32;
+    master.connect(context.destination);
   }
 
-  function tone(freq, dur, type, gain, slideTo) {
-    if (ctx === null || muted) return;
-    const t0 = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, t0);
-    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), t0 + dur);
-    g.gain.setValueAtTime(gain, t0);
-    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-    osc.connect(g);
-    g.connect(master);
-    osc.start(t0);
-    osc.stop(t0 + dur + 0.02);
+  function tone({ frequency, endFrequency, seconds, type = 'square', gain = 0.5 }) {
+    if (context === null || muted) return;
+    const now = context.currentTime;
+    const oscillator = context.createOscillator();
+    const envelope = context.createGain();
+    oscillator.type = type;
+    oscillator.frequency.setValueAtTime(frequency, now);
+    if (endFrequency) oscillator.frequency.exponentialRampToValueAtTime(Math.max(20, endFrequency), now + seconds);
+    envelope.gain.setValueAtTime(gain, now);
+    envelope.gain.exponentialRampToValueAtTime(0.001, now + seconds);
+    oscillator.connect(envelope);
+    envelope.connect(master);
+    oscillator.start(now);
+    oscillator.stop(now + seconds + 0.02);
   }
 
-  function noise(dur, gain, filterFreq) {
-    if (ctx === null || muted || noiseBuffer === null) return;
-    const t0 = ctx.currentTime;
-    const src = ctx.createBufferSource();
-    src.buffer = noiseBuffer;
-    const filter = ctx.createBiquadFilter();
+  function noiseBurst({ seconds, gain = 0.5, lowpass = 1200 }) {
+    if (context === null || muted) return;
+    const now = context.currentTime;
+    const frames = Math.max(1, Math.floor(context.sampleRate * seconds));
+    const buffer = context.createBuffer(1, frames, context.sampleRate);
+    const channel = buffer.getChannelData(0);
+    for (let i = 0; i < frames; i++) channel[i] = (Math.random() * 2 - 1) * (1 - i / frames);
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    const filter = context.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.value = filterFreq;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(gain, t0);
-    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-    src.connect(filter);
-    filter.connect(g);
-    g.connect(master);
-    src.start(t0);
-    src.stop(t0 + dur + 0.02);
-  }
-
-  function scheduleMusic() {
-    if (ctx === null || muted) return;
-    while (nextNoteTime < ctx.currentTime + 0.25) {
-      const freq = BASSLINE[noteIndex % BASSLINE.length];
-      if (freq > 0) {
-        const osc = ctx.createOscillator();
-        const g = ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.value = freq;
-        g.gain.setValueAtTime(0.0001, nextNoteTime);
-        g.gain.exponentialRampToValueAtTime(0.16, nextNoteTime + 0.02);
-        g.gain.exponentialRampToValueAtTime(0.001, nextNoteTime + STEP_SECONDS * 0.9);
-        osc.connect(g);
-        g.connect(master);
-        osc.start(nextNoteTime);
-        osc.stop(nextNoteTime + STEP_SECONDS);
-      }
-      noteIndex += 1;
-      nextNoteTime += STEP_SECONDS;
-    }
+    filter.frequency.value = lowpass;
+    const envelope = context.createGain();
+    envelope.gain.setValueAtTime(gain, now);
+    envelope.gain.exponentialRampToValueAtTime(0.001, now + seconds);
+    source.connect(filter);
+    filter.connect(envelope);
+    envelope.connect(master);
+    source.start(now);
   }
 
   return {
-    /** Call on the first gesture; starts the context and the bassline. */
-    unlock() {
-      if (!ensure()) return;
-      if (ctx.state === 'suspended') void ctx.resume();
-      nextNoteTime = ctx.currentTime + 0.05;
-      noteIndex = 0;
-    },
-    /** Call every frame while playing; keeps the bassline scheduled. */
-    tick() {
-      if (ctx === null || muted) return;
-      musicTimer += 1;
-      if (musicTimer % 6 === 0) scheduleMusic();
-    },
-    shoot() { tone(880, 0.09, 'square', 0.08, 220); },
-    hit() { noise(0.35, 0.5, 900); tone(160, 0.3, 'sawtooth', 0.2, 40); },
-    kill() { noise(0.22, 0.3, 2400); tone(520, 0.12, 'triangle', 0.12, 90); },
-    power() { tone(660, 0.1, 'sine', 0.16); tone(990, 0.16, 'sine', 0.16); },
-    wave() { tone(392, 0.14, 'triangle', 0.18); tone(523, 0.2, 'triangle', 0.18); },
-    over() {
-      tone(330, 0.25, 'sawtooth', 0.16, 220);
-      tone(220, 0.4, 'sawtooth', 0.16, 110);
-      tone(165, 0.7, 'sawtooth', 0.16, 55);
-    },
+    unlock,
+    /** Flips the mute flag; returns the new muted state. */
     toggleMute() {
       muted = !muted;
-      if (master !== null) master.gain.value = muted ? 0 : 0.5;
       return muted;
     },
-    isMuted() { return muted; },
+    isMuted() {
+      return muted;
+    },
+    shoot() {
+      tone({ frequency: 880, endFrequency: 220, seconds: 0.07, type: 'square', gain: 0.16 });
+    },
+    chip() {
+      tone({ frequency: 340, endFrequency: 180, seconds: 0.05, type: 'triangle', gain: 0.2 });
+    },
+    boom() {
+      noiseBurst({ seconds: 0.22, gain: 0.5, lowpass: 900 });
+      tone({ frequency: 160, endFrequency: 40, seconds: 0.2, type: 'sawtooth', gain: 0.3 });
+    },
+    hit() {
+      noiseBurst({ seconds: 0.4, gain: 0.7, lowpass: 600 });
+      tone({ frequency: 220, endFrequency: 36, seconds: 0.42, type: 'sawtooth', gain: 0.45 });
+    },
+    shieldPop() {
+      tone({ frequency: 520, endFrequency: 980, seconds: 0.14, type: 'sine', gain: 0.35 });
+    },
+    pickup() {
+      tone({ frequency: 660, endFrequency: 1320, seconds: 0.12, type: 'sine', gain: 0.32 });
+    },
+    wave() {
+      tone({ frequency: 440, seconds: 0.1, type: 'triangle', gain: 0.3 });
+      setTimeout(() => tone({ frequency: 660, seconds: 0.12, type: 'triangle', gain: 0.3 }), 90);
+    },
+    clear() {
+      tone({ frequency: 523, seconds: 0.1, type: 'triangle', gain: 0.3 });
+      setTimeout(() => tone({ frequency: 784, seconds: 0.14, type: 'triangle', gain: 0.3 }), 100);
+    },
+    gameover() {
+      tone({ frequency: 392, endFrequency: 98, seconds: 0.7, type: 'sawtooth', gain: 0.35 });
+    },
   };
 }

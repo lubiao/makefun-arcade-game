@@ -1,167 +1,131 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed
-// 1/60 s steps (several in a slow frame, none in a fast one), and the renderer
-// paints what is there. The game moves between four screens: title, play, paused
-// and game over.
-//
-// ?seed=N fixes the pattern. ?shot=start|play|action|end (with &seed=N) stages
-// that scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { BEST_KEY, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_KILL, EVENT_OVER, EVENT_POWER, EVENT_SHOT, EVENT_WAVE } from './world.js';
-import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, ACTION_RESTART, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// VOIDBLOOM entry point: wires input, simulation, rendering and sound
+// into one fixed-step loop, owns the title / playing / paused / game-over
+// screens, and serves the deterministic ?shot= scenes for screenshots.
+
 import { createAudio } from './audio.js';
-import { stageShot } from './shots.js';
-
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+import { STEP_SECONDS } from './config.js';
+import { createInput } from './input.js';
+import { drawScene } from './render.js';
+import { SHOT_NAMES, buildShotScene } from './shots.js';
+import { createWorld, stepWorld, takeEvents } from './world.js';
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+const ctx = canvas.getContext('2d');
+const input = createInput(canvas);
 const audio = createAudio();
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+const params = new URLSearchParams(window.location.search);
+const shotName = params.get('shot');
+const shotSeed = Number.parseInt(params.get('seed') ?? '1', 10) || 1;
+
+let screen = 'title';
+let world = null;
+let bestScore = 0;
+let accumulator = 0;
+let lastTimestamp = 0;
+
+function startRun() {
+  world = createWorld(Math.floor(Math.random() * 1000000000) + 1);
+  screen = 'playing';
+  accumulator = 0;
+  input.clearPresses();
+  audio.unlock();
+  audio.wave();
+}
+
+function showTitle() {
+  const scene = buildShotScene('title', 7);
+  world = scene.world;
+  world.ship.invulnerable = 999;
+  screen = 'title';
+}
+
+function viewState() {
+  return { screen, best: bestScore, muted: audio.isMuted() };
+}
+
+function playEventSounds(events) {
+  for (const event of events) {
+    if (event.type === 'shoot') audio.shoot();
+    else if (event.type === 'boom') audio.boom();
+    else if (event.type === 'chip') audio.chip();
+    else if (event.type === 'hit') audio.hit();
+    else if (event.type === 'shieldPop') audio.shieldPop();
+    else if (event.type === 'pickup') audio.pickup();
+    else if (event.type === 'multiplier') audio.pickup();
+    else if (event.type === 'wave') audio.wave();
+    else if (event.type === 'clear') audio.clear();
+    else if (event.type === 'gameover') audio.gameover();
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+function handleScreenKeys() {
+  if (input.consumePress('KeyM')) audio.toggleMute();
+  if (screen === 'title') {
+    if (input.consumeAnyPress(['Enter', 'Space', 'MousePrimary'])) startRun();
+  } else if (screen === 'playing') {
+    if (input.consumeAnyPress(['KeyP', 'Escape'])) screen = 'paused';
+  } else if (screen === 'paused') {
+    if (input.consumeAnyPress(['KeyP', 'Escape', 'Enter'])) screen = 'playing';
+  } else if (screen === 'gameover') {
+    if (input.consumeAnyPress(['KeyR', 'Enter', 'Space', 'MousePrimary'])) startRun();
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best, 1.0);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-
-  // Debug handle for automated checks: the live state and screen.
-  window.__voidbloom = { state: world.state, screen: () => screen, best: () => best };
-
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    audio.unlock();
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce('Playing. 3 ships. Blast the blooms.');
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    audio.over();
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      const muted = audio.toggleMute();
-      announce(muted ? 'Sound off.' : 'Sound on.');
-    }
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) {
-      startGame();
-    } else if (actions & ACTION_RESTART && screen === SCREEN_OVER) {
-      startGame();
-    } else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function playSounds(events) {
-    if (events & EVENT_SHOT) audio.shoot();
-    if (events & EVENT_KILL) audio.kill();
-    if (events & EVENT_HIT) audio.hit();
-    if (events & EVENT_WAVE) audio.wave();
-    if (events & EVENT_POWER) audio.power();
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, { thrust: { x: 0, y: 0 }, aim: { x: 640, y: 300 }, firing: false }, true);
-      return;
-    }
-    const control = {
-      thrust: input.thrust(),
-      aim: input.aim(world.state.player.x, world.state.player.y),
-      firing: input.firing(),
-    };
-    const events = world.step(STEP, control, false);
-    playSounds(events);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) {
-      announce(world.state.lives === 1 ? 'Hit. 1 ship left.' : `Hit. ${world.state.lives} ships left.`);
-    }
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
+function frame(timestamp) {
+  requestAnimationFrame(frame);
+  if (lastTimestamp === 0) lastTimestamp = timestamp;
+  let elapsed = (timestamp - lastTimestamp) / 1000;
+  lastTimestamp = timestamp;
+  if (elapsed > 0.25) elapsed = 0.25;
+  handleScreenKeys();
+  if (screen === 'playing') {
+    accumulator += elapsed;
+    const snapshot = input.snapshot();
+    while (accumulator >= STEP_SECONDS) {
+      stepWorld(world, snapshot, STEP_SECONDS);
+      accumulator -= STEP_SECONDS;
+      playEventSounds(takeEvents(world));
+      if (world.gameOver) {
+        screen = 'gameover';
+        bestScore = Math.max(bestScore, world.score);
+        accumulator = 0;
+        break;
       }
-    } else {
-      accumulator = 0;
     }
-    if (screen === SCREEN_PLAY) audio.tick();
-    renderer.draw(world.state, screen, best, now / 1000);
+  } else if (screen === 'title' || screen === 'gameover') {
+    accumulator += elapsed;
+    const idle = { moveX: 0, moveY: 0, aimX: world.ship.x, aimY: world.ship.y - 100, firing: false };
+    while (accumulator >= STEP_SECONDS) {
+      stepWorld(world, idle, STEP_SECONDS);
+      accumulator -= STEP_SECONDS;
+      takeEvents(world);
+    }
+    if (screen === 'title' && world.gameOver) showTitle();
   }
+  drawScene(ctx, world, viewState());
+}
 
-  // Leaving the tab pauses a running game rather than letting blooms close in unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
+function runShotMode(name, seed) {
+  const scene = buildShotScene(name, seed);
+  world = scene.world;
+  screen = scene.screen;
+  bestScore = Math.max(bestScore, world.score);
+  drawScene(ctx, world, viewState());
+  window.__voidbloomReady = true;
+  const redraw = () => {
+    drawScene(ctx, world, viewState());
+    requestAnimationFrame(redraw);
+  };
+  requestAnimationFrame(redraw);
+}
 
-  announce('Voidbloom. Press Space or click to start.');
+canvas.addEventListener('mousedown', () => audio.unlock());
+window.addEventListener('keydown', () => audio.unlock());
+
+if (shotName !== null && SHOT_NAMES.includes(shotName)) {
+  runShotMode(shotName, shotSeed);
+} else {
+  showTitle();
   requestAnimationFrame(frame);
 }
-
-if (shot) runShot(shot);
-else runGame();
